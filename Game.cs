@@ -35,6 +35,9 @@ public static unsafe class Game
     private static FFXIVReplay.Header lastSelectedHeader;
 
     private static bool wasRecording = false;
+    private static ulong recordingContentId;
+    private static string recordingTitle;
+    private static FFXIVReplay.Header recordingHeader;
 
     private static readonly HashSet<uint> whitelistedContentTypes = [ 1, 2, 3, 4, 5, 9, 28, 29, 30, 37, 39 ]; // 22 Event, 26 Eureka, 27 Carnivale
 
@@ -235,13 +238,20 @@ public static unsafe class Game
         {
             case true when !wasRecording:
                 wasRecording = true;
+                recordingContentId = DalamudApi.PlayerState.ContentId;
+                recordingTitle = Common.ContentsReplayModule->contentTitle.ToString();
+                recordingHeader = Common.ContentsReplayModule->replayHeader;
                 break;
             case false when wasRecording:
                 wasRecording = false;
+                var contentId = recordingContentId;
+                var title = recordingTitle;
+                var header = recordingHeader;
                 DalamudApi.Framework.RunOnTick(() =>
                 {
-                    AutoRenameReplay();
-                    Common.ContentsReplayModule->SetSavedReplayCIDs(DalamudApi.PlayerState.ContentId);
+                    AutoRenameReplay(contentId, title, header);
+                    if (DalamudApi.PlayerState.ContentId == contentId)
+                        Common.ContentsReplayModule->SetSavedReplayCIDs(contentId);
                 }, default, 30);
                 break;
         }
@@ -338,7 +348,7 @@ public static unsafe class Game
         }
     }
 
-    public static void AutoRenameReplay()
+    private static void AutoRenameReplay(ulong contentId, string title, FFXIVReplay.Header recordedHeader, int attempt = 0)
     {
         if (ARealmRecorded.Config.MaxAutoRenamedReplays <= 0)
         {
@@ -348,9 +358,60 @@ public static unsafe class Game
 
         try
         {
-            var (file, replay) = GetReplayList().Where(t => t.Item1.Name.StartsWith("FFXIV_")).MaxBy(t => t.Item1.LastWriteTime);
+            // Headers have their CID cleared for playback. Use the captured character's
+            // slot filenames and recording identity, never the newest file in the folder.
+            if (contentId == 0 || !recordedHeader.IsValid) return;
+            for (int slot = 0; slot < 3; slot++)
+            {
+                var candidate = new FileInfo(Path.Combine(replayFolder, $"FFXIV_{contentId:X16}_{slot:D3}.dat"));
+                if (!candidate.Exists) continue;
 
-            var name = $"{bannedFileCharacters.Replace(Common.ContentsReplayModule->contentTitle.ToString(), string.Empty)} {DateTime.Now:yyyy.MM.dd HH.mm.ss}";
+                FFXIVReplay.Header saved;
+                using (var stream = candidate.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    var bytes = new byte[sizeof(FFXIVReplay.Header)];
+                    if (stream.Read(bytes, 0, bytes.Length) != bytes.Length) continue;
+                    fixed (byte* ptr = bytes)
+                        saved = *(FFXIVReplay.Header*)ptr;
+                    if (!saved.IsValid || saved.timestamp != recordedHeader.timestamp || saved.contentID != recordedHeader.contentID ||
+                        saved.gameBuildNumber != recordedHeader.gameBuildNumber || saved.replayFormatVersion != recordedHeader.replayFormatVersion)
+                        continue;
+
+                    if (saved.totalMS == 0 || saved.replayLength <= 0 ||
+                        stream.Length < (long)sizeof(FFXIVReplay.Header) + sizeof(FFXIVReplay.ChapterArray) + saved.replayLength)
+                        break; // The game has not finished saving yet.
+
+                }
+                FinishAutoRenameReplay(candidate, title, saved, contentId);
+                return;
+            }
+        }
+        catch (IOException e)
+        {
+            if (attempt >= 9)
+            {
+                DalamudApi.PrintError($"Failed to rename replay\n{e}");
+                return;
+            }
+        }
+        catch (Exception e)
+        {
+            DalamudApi.PrintError($"Failed to rename replay\n{e}");
+            return;
+        }
+
+        if (attempt < 9)
+            DalamudApi.Framework.RunOnTick(() => AutoRenameReplay(contentId, title, recordedHeader, attempt + 1), default, 30);
+        else
+            DalamudApi.PrintError("Could not find a completed recording for this client. No other replay was renamed.");
+    }
+
+    private static void FinishAutoRenameReplay(FileInfo file, string title, FFXIVReplay.Header header, ulong contentId)
+    {
+        try
+        {
+            Directory.CreateDirectory(autoRenamedFolder);
+            var name = $"{bannedFileCharacters.Replace(title, string.Empty)} {DateTime.Now:yyyy.MM.dd HH.mm.ss}";
             file.MoveTo(Path.Combine(autoRenamedFolder, $"{name}.dat"));
 
             var renamedFiles = new DirectoryInfo(autoRenamedFolder).GetFiles().Where(f => f.Extension == ".dat").ToList();
@@ -364,7 +425,8 @@ public static unsafe class Game
 
             for (int i = 0; i < 3; i++)
             {
-                if (Common.ContentsReplayModule->savedReplayHeaders[i].timestamp != replay.header.timestamp) continue;
+                if (DalamudApi.PlayerState.ContentId != contentId || Common.ContentsReplayModule->savedReplayHeaders[i].timestamp != header.timestamp ||
+                    Common.ContentsReplayModule->savedReplayHeaders[i].contentID != header.contentID) continue;
                 Common.ContentsReplayModule->savedReplayHeaders[i] = new FFXIVReplay.Header();
                 break;
             }
