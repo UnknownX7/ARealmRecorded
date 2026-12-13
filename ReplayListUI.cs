@@ -75,11 +75,14 @@ public static unsafe class ReplayListUI
         if (ImGui.IsWindowAppearing())
             showPluginSettings = false;
 
+        bool ready;
         using (ImGuiEx.FontBlock.Begin(UiBuilder.IconFont))
         {
-            if (ImGui.Button(FontAwesomeIcon.SyncAlt.ToIconString()))
+            var refresh = ImGui.Button(FontAwesomeIcon.SyncAlt.ToIconString());
+            ready = Game.TryLoadReplayList(refresh);
+            if (!ready || refresh)
             {
-                Game.GetReplayList();
+                editingReplay = -1;
                 needSort = true;
             }
 
@@ -88,11 +91,13 @@ public static unsafe class ReplayListUI
                 Game.OpenReplayFolder();
 
             ImGui.SameLine();
+            ImGui.BeginDisabled(!ready);
             if (ImGui.Button(FontAwesomeIcon.FileArchive.ToIconString()))
             {
                 Game.ArchiveReplays();
                 needSort = true;
             }
+            ImGui.EndDisabled();
         }
         ImGuiEx.SetItemTooltip("Archive saved unplayable replays.");
 
@@ -153,10 +158,12 @@ public static unsafe class ReplayListUI
             }
         }
 
-        if (!showPluginSettings)
+        if (showPluginSettings)
+            DrawPluginSettings();
+        else if (ready)
             DrawReplaysTable(agent);
         else
-            DrawPluginSettings();
+            ImGui.TextDisabled("Loading recordings...");
 
         ImGui.End();
     }
