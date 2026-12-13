@@ -6,6 +6,8 @@ using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Config;
 using Dalamud.Hooking;
@@ -24,12 +26,9 @@ public static unsafe class Game
     public static readonly string deletedFolder = Path.Combine(replayFolder, "deleted");
     private static readonly Regex bannedFileCharacters = new("[\\\\\\/:\\*\\?\"\\<\\>\\|\u0000-\u001F]");
 
-    private static List<(FileInfo, FFXIVReplay)> replayList;
-    public static List<(FileInfo, FFXIVReplay)> ReplayList
-    {
-        get => replayList ?? GetReplayList();
-        set => replayList = value;
-    }
+    public static List<(FileInfo, FFXIVReplay)> ReplayList { get; set; }
+    private static Task<List<(FileInfo, FFXIVReplay)>> replayScan;
+    private static CancellationTokenSource replayScanCancellation;
 
     public static string LastSelectedReplay { get; set; }
     private static FFXIVReplay.Header lastSelectedHeader;
@@ -279,13 +278,12 @@ public static unsafe class Game
     {
         try
         {
-            using var fs = File.OpenRead(path);
-            var size = sizeof(FFXIVReplay.Header) + sizeof(FFXIVReplay.ChapterArray);
-            var bytes = new byte[size];
-            if (fs.Read(bytes, 0, size) != size)
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            FFXIVReplay replay = default;
+            var bytes = new Span<byte>(&replay, sizeof(FFXIVReplay.Header) + sizeof(FFXIVReplay.ChapterArray));
+            if (fs.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false) != bytes.Length)
                 return null;
-            fixed (byte* ptr = bytes)
-                return *(FFXIVReplay*)ptr;
+            return replay;
         }
         catch (Exception e)
         {
@@ -294,7 +292,41 @@ public static unsafe class Game
         }
     }
 
+    public static bool TryLoadReplayList(bool refresh)
+    {
+        if (replayScan == null)
+        {
+            if (!refresh && ReplayList != null) return true;
+            var autoRename = ARealmRecorded.Config.MaxAutoRenamedReplays > 0;
+            replayScanCancellation = new();
+            var token = replayScanCancellation.Token;
+            replayScan = System.Threading.Tasks.Task.Run(() => ReadReplayList(autoRename, token), token);
+        }
+
+        if (!replayScan.IsCompleted) return false;
+        ReplayList = replayScan.GetAwaiter().GetResult();
+        replayScanCancellation.Dispose();
+        replayScanCancellation = null;
+        replayScan = null;
+        return true;
+    }
+
+    private static void CancelReplayScan()
+    {
+        replayScanCancellation?.Cancel();
+        replayScanCancellation?.Dispose();
+        replayScanCancellation = null;
+        replayScan = null;
+    }
+
     public static List<(FileInfo, FFXIVReplay)> GetReplayList()
+    {
+        // A recording or file operation supersedes any pending list from the UI.
+        CancelReplayScan();
+        return ReplayList = ReadReplayList(ARealmRecorded.Config.MaxAutoRenamedReplays > 0);
+    }
+
+    private static List<(FileInfo, FFXIVReplay)> ReadReplayList(bool autoRename, CancellationToken token = default)
     {
         try
         {
@@ -303,27 +335,24 @@ public static unsafe class Game
             var renamedDirectory = new DirectoryInfo(autoRenamedFolder);
             if (!renamedDirectory.Exists)
             {
-                if (ARealmRecorded.Config.MaxAutoRenamedReplays > 0)
+                if (autoRename)
                     renamedDirectory.Create();
                 else
                     renamedDirectory = null;
             }
 
-            var list = (from file in directory.GetFiles().Concat(renamedDirectory?.GetFiles() ?? [])
+            var files = directory.EnumerateFiles().Concat(renamedDirectory?.EnumerateFiles() ?? []);
+            return (from file in files.TakeWhile(_ => !token.IsCancellationRequested)
                     where file.Extension == ".dat"
                     let replay = ReadReplayHeaderAndChapters(file.FullName)
                     where replay is { header.IsValid: true }
                     select (file, replay.Value)
                 ).ToList();
-
-            replayList = list;
         }
         catch
         {
-            replayList = [];
+            return [];
         }
-
-        return replayList;
     }
 
     public static void RenameReplay(FileInfo file, string name)
@@ -585,6 +614,7 @@ public static unsafe class Game
 
     public static void Dispose()
     {
+        CancelReplayScan();
         createGetReplaySegmentHookPatch?.Dispose();
         GetReplayDataSegmentHook?.Dispose();
 
